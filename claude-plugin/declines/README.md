@@ -130,3 +130,11 @@ Records stay in `~/.claude/plugins/store/` until Claude Code clears an unused st
 I designed it, set the rules for what it may store, and tested it on my own system. AI agents wrote the code under my spec and review. I read JavaScript; I don't claim to write it by hand.
 
 Percy Keith, Deploy Axiom. MIT license.
+
+## Grok Build (Terminal UI)
+
+**On Grok:** The `declines-on-grok` skill explains limits. No persistent storage, match, or veto is installed. `PermissionDenied` alone cannot establish that a human rejected exact arguments.
+
+`session.start` has a lifecycle analogue; `tool.check` lacks decline origin and argument-bound identity; `classic.PostToolUse` / `classic.PostToolUseFailure` → same-name observation only; `turn.step` / `turn.complete` cannot correlate Claude denials; `command.run` → guide only.
+
+Use `grok inspect --json` with the plugin root to verify discovery and trust before relying on this port.

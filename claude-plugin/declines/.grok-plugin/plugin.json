@@ -1,0 +1,13 @@
+{
+  "name": "axiom-declines",
+  "description": "Compatibility guide only; no persistent permission-decline matching on Grok.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Deploy Axiom"
+  },
+  "homepage": "https://github.com/percyhendrux123-prog/hermes-declines",
+  "repository": "https://github.com/percyhendrux123-prog/hermes-declines",
+  "license": "MIT",
+  "hooks": "./hooks/grok.json",
+  "skills": "./grok-skills"
+}
