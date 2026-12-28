@@ -96,7 +96,10 @@ Claude Code does not tell a plugin what you answered in a permission dialog. Dec
 
 Subagents settle their own calls, so a background subagent's open prompt is not mistaken for yours.
 
-## Known gaps
+## Known limits
+
+- **Another tool is another request.** A declined `WebFetch` does not hold a `curl` in `Bash`, a script file, or a renamed MCP tool that does the same thing.
+- **Long requests.** Only the first 8,192 characters and 128 distinct words are compared.
 
 - **The dialog itself was not driven.** The inference above is tested against a stand-in for Claude Code and under Claude Code's own mod test kit, with its permission answer stubbed. It has not been run through a real interactive permission dialog, and no real headless run exercised it: `claude -p` cannot answer a dialog, so nobody is there to decline. If Claude Code orders `PostToolUse` or step events differently from what the docs describe, a decline could be missed or recorded late.
 - **It cannot tell who said no.** A call that was asked and did not run is treated as declined. A `PermissionRequest` hook or a managed policy that denies the call after the ask looks the same. Auto mode's classifier was not tested.
@@ -111,7 +114,7 @@ Subagents settle their own calls, so a background subagent's open prompt is not 
 ## Try it with no install
 
 ```
-node --test claude-plugin/tests
+node --test claude-plugin/tests/*.test.mjs
 ```
 
 The tests run the mod's real hooks against a small stand-in for Claude Code. They use no network, start no Claude Code and touch nothing in `~/.claude`. To run the same checks under Claude Code's own test kit, copy `claude-plugin/tests/engine/declines.engine.test.ts.sample` into `claude-plugin/declines/` as `declines.engine.test.ts` and run `claude plugin test` there.
