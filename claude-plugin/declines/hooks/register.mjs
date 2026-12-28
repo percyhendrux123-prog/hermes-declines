@@ -22,7 +22,17 @@ import {
 
 const RECORD_PREFIX = 'd:'
 
-async function getSalt($) {
+// Calls checked in parallel share one read-or-create, so a fresh install cannot end up with two salts.
+let salting
+
+function getSalt($) {
+  salting ??= readOrMakeSalt($).finally(() => {
+    salting = undefined
+  })
+  return salting
+}
+
+async function readOrMakeSalt($) {
   const saved = await $.store.get('salt')
   if (typeof saved === 'string' && saved.length >= 8) return saved
   const fresh = Math.random().toString(36).slice(2) + Date.now().toString(36)
