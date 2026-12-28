@@ -9,6 +9,7 @@ No network calls. No raw prompts stored (normalized text + sha256 only).
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
 import threading
 import time
@@ -29,7 +30,8 @@ log = logging.getLogger(__name__)
 
 TOOL = "cronjob_manage"
 SCHEDULE_KINDS = {"schedule": "create", "schedule_edit": "update"}
-SCHEDULE_PATTERNS = {**SCHEDULE_KINDS, "cron_create": "create", "cron_update": "update"}
+SCHEDULE_PATTERNS = {**SCHEDULE_KINDS, "cron_create": "create", "cron_create_outward": "create",
+                     "cron_update": "update"}
 PENDING_TTL = 3600.0
 PENDING_MAX = 200
 SHORT_TEXT = 60
@@ -121,6 +123,9 @@ class Declines:
         self._job_state = job_state
         self._clock = clock
         self._session_env = get_session_env
+        # Suggested jobs waiting for the host's turn-end card, whose answer carries no call ID.
+        self._deferred: List[Dict[str, Any]] = []
+        self._refreshed_at = 0.0
         self._settings = (core.DEFAULT_THRESHOLD, core.DEFAULT_EXPIRE_DAYS, True)
         self._jobs_view = self._decline_view = (0.0, ())
         self._decline_store_path: Optional[Path] = None
@@ -224,6 +229,42 @@ class Declines:
             self._pending[call] = {"fp": None, "ts": now if entry["fp"] is not None else entry["ts"]}
             bucket = hash(call) % len(self._pending_uncertain_until)
             return entry if entry["ts"] >= self._pending_uncertain_until[bucket] else None
+
+    # -- suggested jobs on the turn-end card ----------------------------
+    def _defer(self, fp: Dict[str, str], kw: Dict[str, Any]) -> None:
+        """Keep a create the host only proposed; its card is answered after the call has ended."""
+        args, result = kw.get("args"), kw.get("result")
+        if not isinstance(args, dict) or not isinstance(result, str) or len(result) > MAX_FIELD * 4:
+            return
+        data = json.loads(result)
+        if not isinstance(data, dict) or data.get("proposed") is not True:
+            return
+        name, prompt = _text(data.get("name")), _text(args.get("prompt")).strip()
+        if not name or not prompt or max(len(name), len(prompt)) > MAX_FIELD:
+            return
+        # The card is keyed by the chat's session key; the classic CLI keys it by session ID instead.
+        keys = {_text(self._session_env("HERMES_SESSION_KEY")) or "default", _text(kw.get("session_id"))} - {""}
+        with self._pending_lock:
+            self._deferred.append({"keys": keys, "name": name, "prompt": prompt, "fp": fp, "ts": time.monotonic()})
+            del self._deferred[:-PENDING_MAX]
+
+    def _answered(self, kw: Dict[str, Any]) -> List[Dict[str, str]]:
+        """The proposals an ID-less "Schedule this job?" answer is about, removed so none is used twice.
+
+        The card must be for the same chat and show both the job's name and its whole prompt.
+        """
+        key, card = _text(kw.get("session_key")), _text(kw.get("description"))
+        if _text(kw.get("tool_call_id")) or not key or _text(kw.get("pattern_key")) != "cron_create":
+            return []
+        with self._pending_lock:
+            now, found, rest = time.monotonic(), [], []
+            for row in self._deferred:
+                if now - row["ts"] >= PENDING_TTL:
+                    continue
+                shown = key in row["keys"] and '"%s" (' % row["name"] in card and row["prompt"] in card
+                (found if shown else rest).append(row)
+            self._deferred = rest
+        return [row["fp"] for row in found]
 
     # -- building a fingerprint from a tool call ---------------------------
     def _origin_scope(self, sid: str, schedule: Any = None, *, stored_origin=None) -> str:
@@ -332,7 +373,8 @@ class Declines:
         self._decline_view = (deadline, rows)
 
     def refresh(self, **kw: Any) -> None:
-        """Off-policy I/O only, called by the bounded pre_llm_call hook."""
+        """Off-policy I/O only, called by the bounded pre_llm_call and post_tool_call hooks."""
+        self._refreshed_at = time.monotonic()
         self._settings = (self.threshold(), self.expire_days(), self.check_existing())
         if self._decline_lock.acquire(blocking=False):
             try:
@@ -474,25 +516,33 @@ class Declines:
     def post_tool_call(self, **kw: Any) -> None:
         try:
             if kw.get("tool_name") != TOOL:
+                # A turn can outlast the snapshot, and pre_llm_call runs only when a turn starts.
+                if self._refreshed_at and time.monotonic() - self._refreshed_at >= SNAPSHOT_TTL / 2:
+                    self.refresh()
                 return
-            self._forget_pending(kw)
+            entry = self._forget_pending(kw)
+            if entry is not None and entry["fp"] is not None:
+                self._defer(entry["fp"], kw)
             self._refresh_jobs()
         except Exception as exc:
             log.warning("hermes-declines post_tool_call: %s: %s", type(exc).__name__, exc)
 
     def post_approval_response(self, **kw: Any) -> None:
         try:
-            if not core.is_user_deny(kw.get("choice")):
-                return
             if kw.get("coalesced") or _text(kw.get("decided_by")) == "aux_llm":
                 return  # follower of an already-recorded prompt, or a model's verdict rather than the user's
+            suggested = self._answered(kw)
+            if not core.is_user_deny(kw.get("choice")):
+                return
             action = self._schedule_action(kw)
             if not action:
                 return  # the generic plugin gate doesn't emit the effective (possibly rewritten) arguments
             entry = self._forget_pending(kw, action=action)
             if entry is not None and entry["fp"] is not None:
+                suggested.append(entry["fp"])
+            for fp in suggested:
                 self._submit_decline(session_key=_text(kw.get("session_key")), surface=_text(kw.get("surface")),
-                                     fingerprint=entry["fp"], now=self._clock())
+                                     fingerprint=fp, now=self._clock())
         except Exception as exc:
             log.warning("hermes-declines post_approval_response: %s: %s", type(exc).__name__, exc)
 
