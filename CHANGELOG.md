@@ -4,7 +4,7 @@
 
 Hermes plugin:
 
-- Denying a suggested job on the card Hermes shows after a turn is now recorded. On Hermes Agent 1.1.1 it was not.
+- Denying a suggested job on the card Hermes shows after a turn is now recorded. On Hermes Agent 1.1.1 it was not. Only the exact job the card lists is recorded; when that is unclear, nothing is.
 - Denying the card for a job that can act outside your chat (`cron_create_outward`) is now recorded.
 - In the CLI, TUI and Desktop, declining a job with no delivery target now holds in later sessions of the same profile. It used to end with the session.
 - A long turn no longer lets the snapshot expire: finished tool calls refresh it.

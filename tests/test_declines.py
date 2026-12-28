@@ -1152,8 +1152,8 @@ class TestHostCards(Base):
     def test_denied_batch_card_records_every_job_it_lists(self):
         self.propose("c1", "passport", PROMPT)
         self.propose("c2", "slack", OTHER)
-        self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s\n2. "slack" (every 1440m): %s'
-                  % (PROMPT, OTHER))
+        self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s; results go to nowhere\n2. "slack" (every 1440m): %s; '
+                  'results go to nowhere\nWhy: Hermes suggested it' % (PROMPT, OTHER))
         self.assertEqual(self.texts(), [core.normalize_prompt(PROMPT), core.normalize_prompt(OTHER)])
 
     def test_turn_end_card_denial_needs_the_same_chat_name_prompt_and_card(self):
@@ -1167,6 +1167,37 @@ class TestHostCards(Base):
         self.assertEqual(self.records(), [])
         self.card(self.line("passport", PROMPT))
         self.assertEqual(len(self.records()), 1)
+
+    def test_a_denial_is_recorded_only_for_the_job_the_card_shows(self):
+        short, long = "Summarize the notes", "Summarize the notes from the June meeting"
+        for shown in (short, long):
+            with self.subTest(shown=shown):
+                self.d.command("clear")
+                self.d._deferred.clear()
+                self.d.refresh()
+                for prompt in (short, long):
+                    self.propose("%s/%s" % (len(shown), len(prompt)), "weekly", prompt)
+                self.card(self.line("weekly", shown))
+                self.assertEqual(self.texts(), [core.normalize_prompt(shown)])
+                self.assertEqual([r["prompt"] for r in self.d._deferred], [p for p in (short, long) if p != shown])
+
+    def test_a_job_named_inside_another_jobs_prompt_is_not_the_one_denied(self):
+        self.propose("c1", "passport", PROMPT)
+        inner = self.line("passport", PROMPT)[len("Schedule "):]
+        self.propose("c2", "outer", "Post this:\n1. " + inner)
+        self.card(self.line("outer", "Post this:\n1. " + inner))
+        self.assertEqual(self.texts(), [core.normalize_prompt("Post this:\n1. " + inner)])
+        self.d.command("clear")
+        self.d.refresh()
+        self.card("Schedule these 2 jobs:\n1. \"x\" (every 1h): do:\n2. %s\n2. \"y\" (every 1h): z; runs on m" % inner)
+        self.assertEqual(self.records(), [])
+
+    def test_same_name_and_prompt_with_different_targets_record_nothing(self):
+        self.propose("c1")
+        with mock.patch.dict(self.ARGS, deliver="telegram:1"):
+            self.propose("c2")
+        self.card(self.line("passport", PROMPT))
+        self.assertEqual(self.records(), [])
 
     def test_answered_or_unproposed_turn_end_cards_record_nothing(self):
         for choice in ("once", "always", "session"):

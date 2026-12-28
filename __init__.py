@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -43,6 +44,10 @@ MAX_WRITES = 32
 SLACK_THREAD_HORIZON_MINUTES = 60
 LOCAL_SOURCES = ("cli", "tui", "desktop", "local")
 ORIGIN_FIELDS = ("platform", "chat_id", "scope_id", "thread_id", "user_id")
+# What Hermes writes straight after a job's whole prompt on the card. Any other text means a longer prompt.
+AFTER_PROMPT = re.compile(r"(?: \((?:skills: |after running )|; (?:checks |runs in |reads output of |tools: |only looks things up|"
+                          r"copied into |runs on |results go to |failure notices go to ))")
+CARD_ROW = re.compile(r'\n([1-9]\d{0,2})\. (?=")')
 
 
 def _short(text: str) -> str:
@@ -68,6 +73,29 @@ def _chat_scope(origin: Any) -> str:
     if not fields[0] or not fields[1] or any(len(value) > MAX_FIELD for value in fields):
         return ""
     return core.scope_digest("chat", *fields)
+
+
+def _card_rows(card: str) -> List[int]:
+    """Where each job listed on a schedule card starts; a row number that appears twice is left out."""
+    if card.startswith('Schedule "'):
+        return [len("Schedule ")]
+    head = re.match(r"Schedule these (\d{1,3}) jobs:(?=\n)", card)
+    if head is None:
+        return []
+    seen: Dict[int, List[int]] = {}
+    for row in CARD_ROW.finditer(card, head.end()):
+        seen.setdefault(int(row.group(1)), []).append(row.end())
+    return [seen[n][0] for n in range(1, int(head.group(1)) + 1) if len(seen.get(n, ())) == 1]
+
+
+def _shows(card: str, start: int, name: str, prompt: str) -> bool:
+    """Whether the row at *start* is this job: its exact name, then exactly its prompt and nothing more of it."""
+    label = '"%s" (' % name
+    if not card.startswith(label, start):
+        return False
+    when = re.compile(r"[^()\n]{0,400}\): ").match(card, start + len(label))
+    return (when is not None and card.startswith(prompt, when.end())
+            and AFTER_PROMPT.match(card, when.end() + len(prompt)) is not None)
 
 
 def _resolve_job(ref: str, jobs):
@@ -252,19 +280,24 @@ class Declines:
     def _answered(self, kw: Dict[str, Any]) -> List[Dict[str, str]]:
         """The proposals an ID-less "Schedule this job?" answer is about, removed so none is used twice.
 
-        The card must be for the same chat and show both the job's name and its whole prompt.
+        The card carries no proposal ID, so each job it lists is matched by chat, exact name and exact
+        whole prompt. A listed job that fits no proposal, or different ones, is left alone.
         """
         key, card = _text(kw.get("session_key")), _text(kw.get("description"))
         if _text(kw.get("tool_call_id")) or not key or _text(kw.get("pattern_key")) != "cron_create":
             return []
+        starts = _card_rows(card)
         with self._pending_lock:
-            now, found, rest = time.monotonic(), [], []
-            for row in self._deferred:
-                if now - row["ts"] >= PENDING_TTL:
-                    continue
-                shown = key in row["keys"] and '"%s" (' % row["name"] in card and row["prompt"] in card
-                (found if shown else rest).append(row)
-            self._deferred = rest
+            now, found = time.monotonic(), []
+            self._deferred = [row for row in self._deferred if now - row["ts"] < PENDING_TTL]
+            here = [row for row in self._deferred if key in row["keys"]]
+            for start in starts:
+                fits = [row for row in here if _shows(card, start, row["name"], row["prompt"])]
+                if fits and all(row["fp"] == fits[0]["fp"] for row in fits):
+                    unused = next((row for row in fits if all(row is not other for other in found)), None)
+                    if unused is not None:
+                        found.append(unused)
+            self._deferred = [row for row in self._deferred if all(row is not other for other in found)]
         return [row["fp"] for row in found]
 
     # -- building a fingerprint from a tool call ---------------------------
