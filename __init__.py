@@ -41,6 +41,7 @@ MAX_JOBS = 256
 MAX_FIELD = 8192
 MAX_WRITES = 32
 SLACK_THREAD_HORIZON_MINUTES = 60
+LOCAL_SOURCES = ("cli", "tui", "desktop", "local")
 ORIGIN_FIELDS = ("platform", "chat_id", "scope_id", "thread_id", "user_id")
 
 
@@ -295,6 +296,10 @@ class Declines:
             scope = _chat_scope(route)
             if scope:
                 return scope
+            if (stored_origin is None and not route["platform"] and not route["chat_id"]
+                    and self._session_env("HERMES_SESSION_SOURCE") in LOCAL_SOURCES):
+                # The person at this machine, not a chat: one scope for the profile, so a "no" outlives /new.
+                return core.scope_digest("local")
         return core.scope_digest("session", sid)
 
     def _proposal(self, args: Dict[str, Any], jobs, sid: str) -> Optional[Dict[str, Any]]:
@@ -476,9 +481,9 @@ class Declines:
                 if (not self_id and not core.normalize_deliver(args.get("deliver"), "") and sid
                         and self._session_env("HERMES_SESSION_ID") == sid
                         and not self._session_env("HERMES_SESSION_CHAT_ID")
-                        and self._session_env("HERMES_SESSION_SOURCE") in ("cli", "tui", "desktop", "local")):
-                    # Hermes stores an omitted local target as 'local'. Keep the historical decline
-                    # scoped to the session, but compare the proposed output target to existing jobs.
+                        and self._session_env("HERMES_SESSION_SOURCE") in LOCAL_SOURCES):
+                    # Hermes stores an omitted local target as 'local'. Keep the decline scoped
+                    # as it was, but compare the proposed output target to existing jobs.
                     dup_fp = {**fp, "deliver": "local", "origin_scope": ""}
                 dup = self._existing_duplicate(dup_fp, threshold, self_id, jobs, deadline)
                 if time.monotonic() >= deadline:

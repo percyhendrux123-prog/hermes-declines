@@ -363,6 +363,34 @@ class TestVeto(Base):
             self.assertNotIn("passport", duplicate["message"])
         self.assertEqual(len(self.records()), 1)  # expiry does not delete the record
 
+    def test_local_decline_holds_in_the_next_local_session(self):
+        for source in ("cli", "tui", "desktop"):
+            with self.subTest(source=source):
+                self.d = plugin.Declines(self.cfg.get, jobs_loader=lambda: [], clock=self.clock, background_writes=False)
+                self.d.command("clear")
+                env = {"HERMES_SESSION_ID": "s1", "HERMES_SESSION_SOURCE": source}
+                self.d._session_env = env.get
+                self.decline()
+                env["HERMES_SESSION_ID"] = "s2"
+                self.assertEqual((self.create(PROMPT_DATED, sid="s2", call="next") or {}).get("action"), "block")
+                self.assertIsNone(self.create(OTHER, sid="s2", call="other"))
+
+    def test_local_decline_reaches_no_chat_or_unverified_session(self):
+        env = {"HERMES_SESSION_ID": "s1", "HERMES_SESSION_SOURCE": "cli"}
+        self.d._session_env = env.get
+        self.decline()
+        with self.subTest("session the host did not confirm"):
+            self.assertIsNone(self.create(PROMPT, sid="s2", call="c2"))
+        with self.subTest("a source that is not a person at this machine"):
+            env.update(HERMES_SESSION_ID="s3", HERMES_SESSION_SOURCE="kanban")
+            self.assertIsNone(self.create(PROMPT, sid="s3", call="c3"))
+        with self.subTest("a platform with no chat id"):
+            env.update(HERMES_SESSION_SOURCE="cli", HERMES_SESSION_PLATFORM="api_server")
+            self.assertIsNone(self.create(PROMPT, sid="s3", call="c4"))
+        with self.subTest("a messaging chat"):
+            env.update(HERMES_SESSION_PLATFORM="telegram", HERMES_SESSION_CHAT_ID="100")
+            self.assertIsNone(self.create(PROMPT, sid="s3", call="c5"))
+
     def test_veto_fires_on_matching_create_with_message(self):
         self.decline()
         res = self.create(PROMPT_DATED, schedule="2026-07-01T10:00:00", call="c2")
