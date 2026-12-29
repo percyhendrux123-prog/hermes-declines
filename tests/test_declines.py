@@ -1125,7 +1125,7 @@ class TestHostCards(Base):
 
     @staticmethod
     def line(name, prompt):
-        return 'Schedule "%s" (every 1440m, runs until you stop it): %s; results go to nowhere' % (name, prompt)
+        return 'Schedule "%s" (every 1440m, runs until you stop it): %s; runs on your main model; results go to nowhere' % (name, prompt)
 
     def texts(self):
         return [r["fingerprint"]["text"] for r in self.records()]
@@ -1152,8 +1152,8 @@ class TestHostCards(Base):
     def test_denied_batch_card_records_every_job_it_lists(self):
         self.propose("c1", "passport", PROMPT)
         self.propose("c2", "slack", OTHER)
-        self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s; results go to nowhere\n2. "slack" (every 1440m): %s; '
-                  'results go to nowhere\nWhy: Hermes suggested it' % (PROMPT, OTHER))
+        self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s; runs on Demo 5; results go to nowhere\n2. "slack" (every 1440m): %s; '
+                  'runs on Demo 5; results go to nowhere\nWhy: Hermes suggested it' % (PROMPT, OTHER))
         self.assertEqual(self.texts(), [core.normalize_prompt(PROMPT), core.normalize_prompt(OTHER)])
 
     def test_turn_end_card_denial_needs_the_same_chat_name_prompt_and_card(self):
@@ -1181,6 +1181,27 @@ class TestHostCards(Base):
                 self.assertEqual(self.texts(), [core.normalize_prompt(shown)])
                 self.assertEqual([r["prompt"] for r in self.d._deferred], [p for p in (short, long) if p != shown])
 
+    def test_a_longer_prompt_is_not_taken_for_the_shorter_one_waiting(self):
+        short = "Summarize the notes"
+        self.propose(name="weekly", prompt=short)
+        for more in ("; checks each section", "; checks a.py first each run", "; runs in /tmp", "; runs on Fridays", "; results go to Ann",
+                     "; runs on Fridays; results go to Ann", " (skills: x)", "; reads output of a", "; tools: all of them; copied into the chat's history",
+                     "; only looks things up, never acts; only looks things up, never acts", "\nand more"):
+            self.card(self.line("weekly", short + more))
+        self.assertEqual(self.records(), [])
+        self.card(self.line("weekly", short).replace("; runs on", "; tools: web, file; runs on") + "\nWhy: x")
+        self.assertEqual(len(self.records()), 1)
+
+    def test_details_the_proposal_asked_for_are_expected_on_the_card(self):
+        extra = dict(skills=["a", "b"], script="x.py", workdir="/w", context_from=["j"])
+        with mock.patch.dict(self.ARGS, extra):
+            self.propose()
+        line = self.line("passport", PROMPT)
+        self.card(line.replace("; runs on", " (skills: a) (after running x.py); runs in /w; reads output of j; runs on"))
+        self.assertEqual(self.records(), [])  # another job's skills
+        self.card(line.replace("; runs on", " (skills: a, b) (after running x.py); runs in /w; reads output of j; runs on"))
+        self.assertEqual(len(self.records()), 1)
+
     def test_a_job_named_inside_another_jobs_prompt_is_not_the_one_denied(self):
         self.propose("c1", "passport", PROMPT)
         inner = self.line("passport", PROMPT)[len("Schedule "):]
@@ -1189,7 +1210,7 @@ class TestHostCards(Base):
         self.assertEqual(self.texts(), [core.normalize_prompt("Post this:\n1. " + inner)])
         self.d.command("clear")
         self.d.refresh()
-        self.card("Schedule these 2 jobs:\n1. \"x\" (every 1h): do:\n2. %s\n2. \"y\" (every 1h): z; runs on m" % inner)
+        self.card("Schedule these 2 jobs:\n1. \"x\" (every 1h): do:\n2. %s\n2. \"y\" (every 1h): z; runs on m; results go to n" % inner)
         self.assertEqual(self.records(), [])
 
     def test_same_name_and_prompt_with_different_targets_record_nothing(self):

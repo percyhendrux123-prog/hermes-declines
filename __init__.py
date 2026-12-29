@@ -44,9 +44,6 @@ MAX_WRITES = 32
 SLACK_THREAD_HORIZON_MINUTES = 60
 LOCAL_SOURCES = ("cli", "tui", "desktop", "local")
 ORIGIN_FIELDS = ("platform", "chat_id", "scope_id", "thread_id", "user_id")
-# What Hermes writes straight after a job's whole prompt on the card. Any other text means a longer prompt.
-AFTER_PROMPT = re.compile(r"(?: \((?:skills: |after running )|; (?:checks |runs in |reads output of |tools: |only looks things up|"
-                          r"copied into |runs on |results go to |failure notices go to ))")
 CARD_ROW = re.compile(r'\n([1-9]\d{0,2})\. (?=")')
 
 
@@ -88,14 +85,37 @@ def _card_rows(card: str) -> List[int]:
     return [seen[n][0] for n in range(1, int(head.group(1)) + 1) if len(seen.get(n, ())) == 1]
 
 
-def _shows(card: str, start: int, name: str, prompt: str) -> bool:
-    """Whether the row at *start* is this job: its exact name, then exactly its prompt and nothing more of it."""
-    label = '"%s" (' % name
+def _tail(args: Dict[str, Any]) -> "re.Pattern[str]":
+    """All that Hermes writes on a card after this proposal's prompt, up to the end of its line. A detail
+    is expected only if the proposal asked for it, so text that merely sounds like one ("; checks each
+    section") is read as more of some other, longer prompt."""
+    skills = args.get("skills") or args.get("skill")
+    names = [skills] if isinstance(skills, str) else skills if isinstance(skills, (list, tuple)) else []
+    parts = [r" \(skills: %s\)" % ", ".join(re.escape(str(name)) for name in names)] if names else []
+    for key, text in (("script", r" \(after running [^\n]{1,400}?\)"), ("monitor_script", r"; checks [^;\n]{1,400} first each run"),
+                      ("monitor_url", r"; checks URL [^;\n]{1,2000} first each run"), ("workdir", r"; runs in [^;\n]{1,1000}"),
+                      ("context_from", r"; reads output of [^;\n]{1,1000}")):
+        if args.get(key) or key == "context_from" and args.get("continuity"):
+            parts.append("(?:%s)?" % text)
+    parts.append(r"(?:; (?:tools: (?:[\w.:-]+(?:, [\w.:-]+)*(?: and your MCP servers)?|every toolset cron jobs get|your MCP servers)|"
+                 r"only looks things up, never acts))?")
+    if args.get("attach_to_session"):
+        parts.append(r"(?:; copied into the chat's history)?")
+    parts.append(r"; runs on [^;\n]{1,300}; results go to [^;\n]{1,1000}")
+    if args.get("failure_deliver"):
+        parts.append(r"(?:; failure notices go to [^;\n]{1,1000})?")
+    parts.append(r"(?=\n|\Z)")
+    return re.compile("".join(parts))
+
+
+def _shows(card: str, start: int, row: Dict[str, Any]) -> bool:
+    """Whether the line at *start* is this job: its exact name, its exact prompt and nothing unexplained."""
+    label = '"%s" (' % row["name"]
     if not card.startswith(label, start):
         return False
     when = re.compile(r"[^()\n]{0,400}\): ").match(card, start + len(label))
-    return (when is not None and card.startswith(prompt, when.end())
-            and AFTER_PROMPT.match(card, when.end() + len(prompt)) is not None)
+    return (when is not None and card.startswith(row["prompt"], when.end())
+            and row["tail"].match(card, when.end() + len(row["prompt"])) is not None)
 
 
 def _resolve_job(ref: str, jobs):
@@ -274,14 +294,16 @@ class Declines:
         # The card is keyed by the chat's session key; the classic CLI keys it by session ID instead.
         keys = {_text(self._session_env("HERMES_SESSION_KEY")) or "default", _text(kw.get("session_id"))} - {""}
         with self._pending_lock:
-            self._deferred.append({"keys": keys, "name": name, "prompt": prompt, "fp": fp, "ts": time.monotonic()})
+            self._deferred.append({"keys": keys, "name": name, "prompt": prompt, "tail": _tail(args), "fp": fp,
+                                   "ts": time.monotonic()})
             del self._deferred[:-PENDING_MAX]
 
     def _answered(self, kw: Dict[str, Any]) -> List[Dict[str, str]]:
         """The proposals an ID-less "Schedule this job?" answer is about, removed so none is used twice.
 
         The card carries no proposal ID, so each job it lists is matched by chat, exact name and exact
-        whole prompt. A listed job that fits no proposal, or different ones, is left alone.
+        whole prompt, and the rest of its line has to be what Hermes writes for that proposal. A listed
+        job that fits no proposal, or different ones, is left alone.
         """
         key, card = _text(kw.get("session_key")), _text(kw.get("description"))
         if _text(kw.get("tool_call_id")) or not key or _text(kw.get("pattern_key")) != "cron_create":
@@ -292,7 +314,7 @@ class Declines:
             self._deferred = [row for row in self._deferred if now - row["ts"] < PENDING_TTL]
             here = [row for row in self._deferred if key in row["keys"]]
             for start in starts:
-                fits = [row for row in here if _shows(card, start, row["name"], row["prompt"])]
+                fits = [row for row in here if _shows(card, start, row)]
                 if fits and all(row["fp"] == fits[0]["fp"] for row in fits):
                     unused = next((row for row in fits if all(row is not other for other in found)), None)
                     if unused is not None:
