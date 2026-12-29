@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -87,16 +88,30 @@ def _card_rows(card: str) -> List[int]:
 
 def _tail(args: Dict[str, Any]) -> "re.Pattern[str]":
     """All that Hermes writes on a card after this proposal's prompt, up to the end of its line. A detail
-    is expected only if the proposal asked for it, so text that merely sounds like one ("; checks each
-    section") is read as more of some other, longer prompt."""
+    is expected only if the proposal asked for it, and with the value it asked for, so text that merely
+    sounds like one ("; runs in /archive") is read as more of some other, longer prompt."""
     skills = args.get("skills") or args.get("skill")
     names = [skills] if isinstance(skills, str) else skills if isinstance(skills, (list, tuple)) else []
     parts = [r" \(skills: %s\)" % ", ".join(re.escape(str(name)) for name in names)] if names else []
-    for key, text in (("script", r" \(after running [^\n]{1,400}?\)"), ("monitor_script", r"; checks [^;\n]{1,400} first each run"),
-                      ("monitor_url", r"; checks URL [^;\n]{1,2000} first each run"), ("workdir", r"; runs in [^;\n]{1,1000}"),
-                      ("context_from", r"; reads output of [^;\n]{1,1000}")):
-        if args.get(key) or key == "context_from" and args.get("continuity"):
-            parts.append("(?:%s)?" % text)
+
+    def named(key: str) -> str:
+        return re.escape(_text(args.get(key)).strip().rsplit("/", 1)[-1])
+
+    # A detail that was asked for has to be there with its own value.
+    if args.get("script"):
+        parts.append(r" \(after running [^\n]{0,1000}?%s[^\n]{0,1000}?\)" % named("script"))
+    if args.get("monitor_script"):
+        parts.append(r"; checks [^;\n]{0,1000}?%s[^;\n]{0,1000}? first each run" % named("monitor_script"))
+    if args.get("monitor_url"):
+        parts.append(r"; checks URL %s first each run" % re.escape(_text(args["monitor_url"]).strip()))
+    if args.get("workdir"):
+        folder = os.path.expanduser(_text(args["workdir"]).strip())
+        parts.append(r"; runs in (?:%s)" % "|".join(sorted({re.escape(f) for f in (folder, os.path.normpath(folder), os.path.realpath(folder))})))
+    if args.get("context_from"):
+        jobs = args["context_from"]
+        parts.append(r"; reads output of %s" % ", ".join(re.escape(str(job)) for job in ([jobs] if isinstance(jobs, str) else jobs)))
+    elif args.get("continuity"):
+        parts.append(r"(?:; reads output of [^;\n]{1,1000})?")
     parts.append(r"(?:; (?:tools: (?:[\w.:-]+(?:, [\w.:-]+)*(?: and your MCP servers)?|every toolset cron jobs get|your MCP servers)|"
                  r"only looks things up, never acts))?")
     if args.get("attach_to_session"):
@@ -293,8 +308,9 @@ class Declines:
             return
         # The card is keyed by the chat's session key; the classic CLI keys it by session ID instead.
         keys = {_text(self._session_env("HERMES_SESSION_KEY")) or "default", _text(kw.get("session_id"))} - {""}
+        tail = _tail(args)
         with self._pending_lock:
-            self._deferred.append({"keys": keys, "name": name, "prompt": prompt, "tail": _tail(args), "fp": fp,
+            self._deferred.append({"keys": keys, "name": name, "prompt": prompt, "tail": tail, "fp": fp,
                                    "ts": time.monotonic()})
             del self._deferred[:-PENDING_MAX]
 

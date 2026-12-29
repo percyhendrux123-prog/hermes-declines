@@ -1198,9 +1198,23 @@ class TestHostCards(Base):
             self.propose()
         line = self.line("passport", PROMPT)
         self.card(line.replace("; runs on", " (skills: a) (after running x.py); runs in /w; reads output of j; runs on"))
-        self.assertEqual(self.records(), [])  # another job's skills
+        self.card(line.replace("; runs on", " (skills: a, b) (after running x.py); runs in /archive; reads output of j; runs on"))
+        self.card(line.replace("; runs on", " (skills: a, b) (after running x.py); reads output of j; runs on"))
+        self.assertEqual(self.records(), [])  # another job's skills or folder, or none
         self.card(line.replace("; runs on", " (skills: a, b) (after running x.py); runs in /w; reads output of j; runs on"))
         self.assertEqual(len(self.records()), 1)
+
+    def test_a_prompt_that_ends_in_a_folder_is_not_the_shorter_job_with_a_folder(self):
+        short = "Prepare the monthly report"
+        with mock.patch.dict(self.ARGS, workdir="/reports"):
+            self.propose(name="weekly", prompt=short)
+        self.card(self.line("weekly", short + "; runs in /archive"))
+        self.assertEqual(self.records(), [])
+        self.propose("c2", "weekly", short + "; runs in /archive")
+        self.card(self.line("weekly", short + "; runs in /archive"))
+        self.assertEqual(self.texts(), [core.normalize_prompt(short + "; runs in /archive")])
+        self.card(self.line("weekly", short).replace("; runs on", "; runs in /reports; runs on"))
+        self.assertEqual(len(self.records()), 2)
 
     def test_a_job_named_inside_another_jobs_prompt_is_not_the_one_denied(self):
         self.propose("c1", "passport", PROMPT)
