@@ -1225,6 +1225,26 @@ class TestHostCards(Base):
                   "(after running script y.py); runs in /w%s" % (PROMPT, OTHER, tail))
         self.assertEqual(self.records(), [])
 
+    def test_a_numbered_list_inside_a_job_is_not_the_next_job(self):
+        tail = "; runs on Demo 5; results go to nowhere"
+        for item in ('3. "Shipping"', '2. "Shipping"', '1. "Shipping" (all)', '3. "x" (every 1h): y'):
+            for where in ("prompt", "script"):
+                with self.subTest(item=item, where=where):
+                    self.d.command("clear")
+                    self.d._deferred.clear()
+                    self.d.refresh()
+                    prompt, extra, body = PROMPT, {}, ""
+                    if where == "prompt":
+                        prompt = PROMPT + "\nCheck:\n" + item + "\nthen stop"
+                    else:
+                        extra, body = {"script": "x.py"}, " (after running script x.py:\n%s\nrun())" % item
+                    with mock.patch.dict(self.ARGS, extra):
+                        self.propose(item + where, "passport", prompt)
+                    self.propose(item + where + "2", "slack", OTHER)
+                    self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s%s%s\n2. "slack" (every 1440m): %s%s\nWhy: x'
+                              % (prompt, body, tail, OTHER, tail))
+                    self.assertEqual(len(self.records()), 2)
+
     def test_a_prompt_that_ends_in_a_folder_is_not_the_shorter_job_with_a_folder(self):
         short = "Prepare the monthly report"
         with mock.patch.dict(self.ARGS, workdir="/reports"):

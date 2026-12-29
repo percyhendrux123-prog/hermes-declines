@@ -45,7 +45,8 @@ MAX_WRITES = 32
 SLACK_THREAD_HORIZON_MINUTES = 60
 LOCAL_SOURCES = ("cli", "tui", "desktop", "local")
 ORIGIN_FIELDS = ("platform", "chat_id", "scope_id", "thread_id", "user_id")
-CARD_ROW = re.compile(r'\n([1-9]\d{0,2})\. (?=")')
+# A numbered line that opens as a job does: `2. "name" (when): `. A numbered list in a prompt or a script doesn't.
+CARD_ROW = re.compile(r'\n([1-9]\d{0,2})\. (?="[^\n]*?" \([^()\n]{0,400}\): )')
 
 
 def _short(text: str) -> str:
@@ -81,10 +82,11 @@ def _card_rows(card: str) -> List[Tuple[int, int]]:
     if head is None:
         return []
     seen: Dict[int, List[Tuple[int, int]]] = {}
-    rows = list(CARD_ROW.finditer(card, head.end()))
+    count = int(head.group(1))
+    rows = [row for row in CARD_ROW.finditer(card, head.end()) if int(row.group(1)) <= count]
     for row, after in zip(rows, rows[1:] + [None]):
         seen.setdefault(int(row.group(1)), []).append((row.end(), after.start() if after else len(card)))
-    return [seen[n][0] for n in range(1, int(head.group(1)) + 1) if len(seen.get(n, ())) == 1]
+    return [seen[n][0] for n in range(1, count + 1) if len(seen.get(n, ())) == 1]
 
 
 def _tail(args: Dict[str, Any]) -> "re.Pattern[str]":
