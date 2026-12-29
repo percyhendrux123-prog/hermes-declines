@@ -1,7 +1,7 @@
 {
   "name": "axiom-declines",
   "description": "Compatibility guide only; no persistent permission-decline matching on Grok.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "Deploy Axiom"
   },

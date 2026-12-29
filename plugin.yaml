@@ -1,5 +1,5 @@
 name: hermes-declines
-version: 0.1.0
+version: 0.1.1
 manifest_version: 2
 api_version: 1
 description: Remembers scheduled jobs the user declined and vetoes the same job when the model proposes it again, or when a matching job already exists (active or paused). Stores only a normalized prompt, its sha256, deliver target, schedule kind, timestamp, session key and surface. Fails open; no network calls.

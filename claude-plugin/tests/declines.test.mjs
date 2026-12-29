@@ -3,7 +3,7 @@
 // The mod's own hooks run against a small stand-in for Claude Code: a recorder
 // for `on`, a Map behind `$.store`, and a stub for `$.session.root` and
 // `$.command.register`. Nothing here starts Claude Code or touches ~/.claude.
-// Run: node --test claude-plugin/tests
+// Run: node --test claude-plugin/tests/*.test.mjs
 import assert from 'node:assert/strict'
 import { readFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -337,6 +337,14 @@ test('forgetting one decline leaves another matching decline holding', async () 
   assert.equal((await engine.check(bash('make release', 'toolu_3'))).decision, 'ask')
 })
 
+test('two calls checked at once on a fresh install share one salt, so both declines hold', async () => {
+  const engine = makeEngine()
+  await Promise.all([engine.check(bash('rm -rf build output', 'a')), engine.check(bash('curl the status page', 'b'))])
+  await engine.turnEnds()
+  assert.equal((await engine.check(bash('rm -rf build output', 'c'))).decision, 'deny')
+  assert.equal((await engine.check(bash('curl the status page', 'd'))).decision, 'deny')
+})
+
 test('the store stays bounded', async () => {
   const engine = makeEngine()
   for (let i = 0; i < 205; i++) {
@@ -399,7 +407,7 @@ test('manifest, hooks file and marketplace are consistent', () => {
   const market = JSON.parse(readFileSync(join(HERE, '..', '..', '.claude-plugin', 'marketplace.json'), 'utf8'))
   assert.equal(manifest.name, 'axiom-declines')
   assert.equal(manifest.displayName, 'Declines')
-  assert.equal(manifest.version, '0.1.0')
+  assert.equal(manifest.version, '0.1.1')
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.author.name, 'Deploy Axiom')
   assert.equal(manifest.homepage, manifest.repository)

@@ -9,13 +9,16 @@ No network calls. No raw prompts stored (normalized text + sha256 only).
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
+import os
+import re
 import threading
 import time
 from collections import deque
 from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import core
 
@@ -29,7 +32,8 @@ log = logging.getLogger(__name__)
 
 TOOL = "cronjob_manage"
 SCHEDULE_KINDS = {"schedule": "create", "schedule_edit": "update"}
-SCHEDULE_PATTERNS = {**SCHEDULE_KINDS, "cron_create": "create", "cron_update": "update"}
+SCHEDULE_PATTERNS = {**SCHEDULE_KINDS, "cron_create": "create", "cron_create_outward": "create",
+                     "cron_update": "update"}
 PENDING_TTL = 3600.0
 PENDING_MAX = 200
 SHORT_TEXT = 60
@@ -39,7 +43,10 @@ MAX_JOBS = 256
 MAX_FIELD = 8192
 MAX_WRITES = 32
 SLACK_THREAD_HORIZON_MINUTES = 60
+LOCAL_SOURCES = ("cli", "tui", "desktop", "local")
 ORIGIN_FIELDS = ("platform", "chat_id", "scope_id", "thread_id", "user_id")
+# A numbered line that opens as a job does: `2. "name" (when): `. A numbered list in a prompt or a script doesn't.
+CARD_ROW = re.compile(r'\n([1-9]\d{0,2})\. (?="[^\n]*?" \([^()\n]{0,400}\): )')
 
 
 def _short(text: str) -> str:
@@ -65,6 +72,68 @@ def _chat_scope(origin: Any) -> str:
     if not fields[0] or not fields[1] or any(len(value) > MAX_FIELD for value in fields):
         return ""
     return core.scope_digest("chat", *fields)
+
+
+def _card_rows(card: str) -> List[Tuple[int, int]]:
+    """Where each job listed on a schedule card starts and ends; a row number that appears twice is left out."""
+    if card.startswith('Schedule "'):
+        return [(len("Schedule "), len(card))]
+    head = re.match(r"Schedule these (\d{1,3}) jobs:(?=\n)", card)
+    if head is None:
+        return []
+    seen: Dict[int, List[Tuple[int, int]]] = {}
+    count = int(head.group(1))
+    rows = [row for row in CARD_ROW.finditer(card, head.end()) if int(row.group(1)) <= count]
+    for row, after in zip(rows, rows[1:] + [None]):
+        seen.setdefault(int(row.group(1)), []).append((row.end(), after.start() if after else len(card)))
+    return [seen[n][0] for n in range(1, count + 1) if len(seen.get(n, ())) == 1]
+
+
+def _tail(args: Dict[str, Any]) -> "re.Pattern[str]":
+    """All that Hermes writes on a card after this proposal's prompt, up to the end of its line. A detail
+    is expected only if the proposal asked for it, and with the value it asked for, so text that merely
+    sounds like one ("; runs in /archive") is read as more of some other, longer prompt."""
+    skills = args.get("skills") or args.get("skill")
+    names = [skills] if isinstance(skills, str) else skills if isinstance(skills, (list, tuple)) else []
+    parts = [r" \(skills: %s\)" % ", ".join(re.escape(str(name)) for name in names)] if names else []
+
+    def script(key: str) -> str:  # its name as given, and its first lines when Hermes could read it
+        return r"script %s(?::\n[\s\S]{0,20000}?)?" % re.escape(_text(args.get(key)).strip())
+
+    # A detail that was asked for has to be there with its own value.
+    if args.get("script"):
+        parts.append(r" \(after running %s\)" % script("script"))
+    if args.get("monitor_script"):
+        parts.append(r"; checks %s first each run" % script("monitor_script"))
+    if args.get("monitor_url"):
+        parts.append(r"; checks URL %s first each run" % re.escape(_text(args["monitor_url"]).strip()))
+    if args.get("workdir"):
+        folder = os.path.expanduser(_text(args["workdir"]).strip())
+        parts.append(r"; runs in (?:%s)" % "|".join(sorted({re.escape(f) for f in (folder, os.path.normpath(folder), os.path.realpath(folder))})))
+    if args.get("context_from"):
+        jobs = args["context_from"]
+        parts.append(r"; reads output of %s" % ", ".join(re.escape(str(job)) for job in ([jobs] if isinstance(jobs, str) else jobs)))
+    elif args.get("continuity"):
+        parts.append(r"(?:; reads output of [^;\n]{1,1000})?")
+    parts.append(r"(?:; (?:tools: (?:[\w.:-]+(?:, [\w.:-]+)*(?: and your MCP servers)?|every toolset cron jobs get|your MCP servers)|"
+                 r"only looks things up, never acts))?")
+    if args.get("attach_to_session"):
+        parts.append(r"(?:; copied into the chat's history)?")
+    parts.append(r"; runs on [^;\n]{1,300}; results go to [^;\n]{1,1000}")
+    if args.get("failure_deliver"):
+        parts.append(r"(?:; failure notices go to [^;\n]{1,1000})?")
+    parts.append(r"(?=\n|\Z)")
+    return re.compile("".join(parts))
+
+
+def _shows(card: str, start: int, end: int, row: Dict[str, Any]) -> bool:
+    """Whether the entry from *start* to *end* is this job: its exact name, its exact prompt and nothing unexplained."""
+    label = '"%s" (' % row["name"]
+    if not card.startswith(label, start):
+        return False
+    when = re.compile(r"[^()\n]{0,400}\): ").match(card, start + len(label))
+    return (when is not None and card.startswith(row["prompt"], when.end())
+            and row["tail"].match(card, when.end() + len(row["prompt"]), end) is not None)
 
 
 def _resolve_job(ref: str, jobs):
@@ -121,6 +190,9 @@ class Declines:
         self._job_state = job_state
         self._clock = clock
         self._session_env = get_session_env
+        # Suggested jobs waiting for the host's turn-end card, whose answer carries no call ID.
+        self._deferred: List[Dict[str, Any]] = []
+        self._refreshed_at = 0.0
         self._settings = (core.DEFAULT_THRESHOLD, core.DEFAULT_EXPIRE_DAYS, True)
         self._jobs_view = self._decline_view = (0.0, ())
         self._decline_store_path: Optional[Path] = None
@@ -225,6 +297,50 @@ class Declines:
             bucket = hash(call) % len(self._pending_uncertain_until)
             return entry if entry["ts"] >= self._pending_uncertain_until[bucket] else None
 
+    # -- suggested jobs on the turn-end card ----------------------------
+    def _defer(self, fp: Dict[str, str], kw: Dict[str, Any]) -> None:
+        """Keep a create the host only proposed; its card is answered after the call has ended."""
+        args, result = kw.get("args"), kw.get("result")
+        if not isinstance(args, dict) or not isinstance(result, str) or len(result) > MAX_FIELD * 4:
+            return
+        data = json.loads(result)
+        if not isinstance(data, dict) or data.get("proposed") is not True:
+            return
+        name, prompt = _text(data.get("name")), _text(args.get("prompt")).strip()
+        if not name or not prompt or max(len(name), len(prompt)) > MAX_FIELD:
+            return
+        # The card is keyed by the chat's session key; the classic CLI keys it by session ID instead.
+        keys = {_text(self._session_env("HERMES_SESSION_KEY")) or "default", _text(kw.get("session_id"))} - {""}
+        tail = _tail(args)
+        with self._pending_lock:
+            self._deferred.append({"keys": keys, "name": name, "prompt": prompt, "tail": tail, "fp": fp,
+                                   "ts": time.monotonic()})
+            del self._deferred[:-PENDING_MAX]
+
+    def _answered(self, kw: Dict[str, Any]) -> List[Dict[str, str]]:
+        """The proposals an ID-less "Schedule this job?" answer is about, removed so none is used twice.
+
+        The card carries no proposal ID, so each job it lists is matched by chat, exact name and exact
+        whole prompt, and the rest of its line has to be what Hermes writes for that proposal. A listed
+        job that fits no proposal, or different ones, is left alone.
+        """
+        key, card = _text(kw.get("session_key")), _text(kw.get("description"))
+        if _text(kw.get("tool_call_id")) or not key or _text(kw.get("pattern_key")) != "cron_create":
+            return []
+        starts = _card_rows(card)
+        with self._pending_lock:
+            now, found = time.monotonic(), []
+            self._deferred = [row for row in self._deferred if now - row["ts"] < PENDING_TTL]
+            here = [row for row in self._deferred if key in row["keys"]]
+            for start, end in starts:
+                fits = [row for row in here if _shows(card, start, end, row)]
+                if fits and all(row["fp"] == fits[0]["fp"] for row in fits):
+                    unused = next((row for row in fits if all(row is not other for other in found)), None)
+                    if unused is not None:
+                        found.append(unused)
+            self._deferred = [row for row in self._deferred if all(row is not other for other in found)]
+        return [row["fp"] for row in found]
+
     # -- building a fingerprint from a tool call ---------------------------
     def _origin_scope(self, sid: str, schedule: Any = None, *, stored_origin=None) -> str:
         if not sid or len(sid) > MAX_FIELD:
@@ -254,6 +370,10 @@ class Declines:
             scope = _chat_scope(route)
             if scope:
                 return scope
+            if (stored_origin is None and not route["platform"] and not route["chat_id"]
+                    and self._session_env("HERMES_SESSION_SOURCE") in LOCAL_SOURCES):
+                # The person at this machine, not a chat: one scope for the profile, so a "no" outlives /new.
+                return core.scope_digest("local")
         return core.scope_digest("session", sid)
 
     def _proposal(self, args: Dict[str, Any], jobs, sid: str) -> Optional[Dict[str, Any]]:
@@ -332,7 +452,8 @@ class Declines:
         self._decline_view = (deadline, rows)
 
     def refresh(self, **kw: Any) -> None:
-        """Off-policy I/O only, called by the bounded pre_llm_call hook."""
+        """Off-policy I/O only, called by the bounded pre_llm_call and post_tool_call hooks."""
+        self._refreshed_at = time.monotonic()
         self._settings = (self.threshold(), self.expire_days(), self.check_existing())
         if self._decline_lock.acquire(blocking=False):
             try:
@@ -434,9 +555,9 @@ class Declines:
                 if (not self_id and not core.normalize_deliver(args.get("deliver"), "") and sid
                         and self._session_env("HERMES_SESSION_ID") == sid
                         and not self._session_env("HERMES_SESSION_CHAT_ID")
-                        and self._session_env("HERMES_SESSION_SOURCE") in ("cli", "tui", "desktop", "local")):
-                    # Hermes stores an omitted local target as 'local'. Keep the historical decline
-                    # scoped to the session, but compare the proposed output target to existing jobs.
+                        and self._session_env("HERMES_SESSION_SOURCE") in LOCAL_SOURCES):
+                    # Hermes stores an omitted local target as 'local'. Keep the decline scoped
+                    # as it was, but compare the proposed output target to existing jobs.
                     dup_fp = {**fp, "deliver": "local", "origin_scope": ""}
                 dup = self._existing_duplicate(dup_fp, threshold, self_id, jobs, deadline)
                 if time.monotonic() >= deadline:
@@ -474,25 +595,33 @@ class Declines:
     def post_tool_call(self, **kw: Any) -> None:
         try:
             if kw.get("tool_name") != TOOL:
+                # A turn can outlast the snapshot, and pre_llm_call runs only when a turn starts.
+                if self._refreshed_at and time.monotonic() - self._refreshed_at >= SNAPSHOT_TTL / 2:
+                    self.refresh()
                 return
-            self._forget_pending(kw)
+            entry = self._forget_pending(kw)
+            if entry is not None and entry["fp"] is not None:
+                self._defer(entry["fp"], kw)
             self._refresh_jobs()
         except Exception as exc:
             log.warning("hermes-declines post_tool_call: %s: %s", type(exc).__name__, exc)
 
     def post_approval_response(self, **kw: Any) -> None:
         try:
-            if not core.is_user_deny(kw.get("choice")):
-                return
             if kw.get("coalesced") or _text(kw.get("decided_by")) == "aux_llm":
                 return  # follower of an already-recorded prompt, or a model's verdict rather than the user's
+            suggested = self._answered(kw)
+            if not core.is_user_deny(kw.get("choice")):
+                return
             action = self._schedule_action(kw)
             if not action:
                 return  # the generic plugin gate doesn't emit the effective (possibly rewritten) arguments
             entry = self._forget_pending(kw, action=action)
             if entry is not None and entry["fp"] is not None:
+                suggested.append(entry["fp"])
+            for fp in suggested:
                 self._submit_decline(session_key=_text(kw.get("session_key")), surface=_text(kw.get("surface")),
-                                     fingerprint=entry["fp"], now=self._clock())
+                                     fingerprint=fp, now=self._clock())
         except Exception as exc:
             log.warning("hermes-declines post_approval_response: %s: %s", type(exc).__name__, exc)
 

@@ -16,6 +16,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unicodedata import decimal
@@ -24,6 +25,7 @@ DEFAULT_THRESHOLD = 0.6
 DEFAULT_EXPIRE_DAYS = 30
 DAY = 86400.0
 MAX_SNAPSHOT_BYTES = 256 * 1024
+LOCK_WAIT = 2.0  # seconds a command waits for another writer before giving up
 
 
 class SnapshotTooLarge(ValueError):
@@ -202,11 +204,17 @@ def make_fingerprint(prompt: Any, deliver: Any, schedule: Any, *, origin_scope: 
     }
 
 
+@lru_cache(maxsize=2048)  # one proposal is compared with every record: split each text once
+def _tokens(text: str) -> frozenset:
+    return frozenset(text.split())
+
+
 def jaccard(a: str, b: str) -> float:
-    ta, tb = set(a.split()), set(b.split())
+    ta, tb = _tokens(a), _tokens(b)
     if not ta or not tb:
         return 0.0
-    return len(ta & tb) / float(len(ta | tb))
+    both = len(ta & tb)  # no union set: that would cost the longer text's size on every record
+    return both / float(len(ta) + len(tb) - both)
 
 
 def uses_origin(deliver: str) -> bool:
@@ -317,12 +325,15 @@ def _read_snapshot_file(path, *, dir_fd: Optional[int] = None) -> Any:
 
 def active_records(records, expire_days: float, now: float):
     cutoff = expire_days * DAY
-    return (r for r in records if isinstance(r.get("ts"), (int, float)) and now < r["ts"] + cutoff)
+    # The upper bound is year 9999: a later time can't be printed, and would fail every check after it.
+    return (r for r in records if isinstance(r.get("ts"), (int, float)) and 0 <= r["ts"] <= 253402300799
+            and now < r["ts"] + cutoff)
 
 
 def find_match(records, fingerprint: Dict[str, Any], threshold: float, expire_days: float, now: float,
                *, deadline: float):
-    for record in active_records(records, expire_days, now):
+    # Newest first: if the budget runs out, what is left unread is the oldest.
+    for record in reversed(list(active_records(records, expire_days, now))):
         if time.monotonic() >= deadline:
             break
         if fingerprints_match(record["fingerprint"], fingerprint, threshold):
@@ -354,7 +365,15 @@ class Store:
                 store._ensure_dir()
                 fd = os.open(str(store.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                    deadline = time.monotonic() + (LOCK_WAIT if blocking else 0)
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.02)
                     os.fchmod(fd, 0o600)
                 except BaseException:
                     os.close(fd)
@@ -377,8 +396,9 @@ class Store:
                 data = json.load(fh)
         except FileNotFoundError:
             return []
-        except (ValueError, OSError):
-            # Corrupt store: keep the evidence, start clean (fail open).
+        except ValueError:
+            # Corrupt store: keep the evidence, start clean (fail open). An OSError is not
+            # corruption: it propagates, so a passing read failure never discards good records.
             try:
                 bad = "%s.corrupt-%d" % (self.path, int(time.time()))
                 os.replace(self.path, bad)
@@ -391,7 +411,8 @@ class Store:
     @staticmethod
     def _records(data: Any) -> List[Dict[str, Any]]:
         recs = data.get("declines") if isinstance(data, dict) else None
-        return [r for r in recs if isinstance(r, dict) and isinstance(r.get("fingerprint"), dict)] \
+        return [r for r in recs if isinstance(r, dict) and isinstance(r.get("fingerprint"), dict)
+                and all(isinstance(r["fingerprint"].get(k, ""), str) for k in ("text", "deliver"))] \
             if isinstance(recs, list) else []
 
     def _write(self, records: List[Dict[str, Any]], *, bounded: bool = False) -> None:

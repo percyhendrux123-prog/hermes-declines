@@ -3,6 +3,7 @@
 Stdlib only, no network, no Hermes install. Temp dirs live under the Hermes scratch
 directory and paths are compared through os.path.realpath.
 """
+import ast
 import fcntl
 import importlib.util
 import json
@@ -361,6 +362,34 @@ class TestVeto(Base):
             self.assertEqual(duplicate["action"], "block")
             self.assertNotIn("passport", duplicate["message"])
         self.assertEqual(len(self.records()), 1)  # expiry does not delete the record
+
+    def test_local_decline_holds_in_the_next_local_session(self):
+        for source in ("cli", "tui", "desktop"):
+            with self.subTest(source=source):
+                self.d = plugin.Declines(self.cfg.get, jobs_loader=lambda: [], clock=self.clock, background_writes=False)
+                self.d.command("clear")
+                env = {"HERMES_SESSION_ID": "s1", "HERMES_SESSION_SOURCE": source}
+                self.d._session_env = env.get
+                self.decline()
+                env["HERMES_SESSION_ID"] = "s2"
+                self.assertEqual((self.create(PROMPT_DATED, sid="s2", call="next") or {}).get("action"), "block")
+                self.assertIsNone(self.create(OTHER, sid="s2", call="other"))
+
+    def test_local_decline_reaches_no_chat_or_unverified_session(self):
+        env = {"HERMES_SESSION_ID": "s1", "HERMES_SESSION_SOURCE": "cli"}
+        self.d._session_env = env.get
+        self.decline()
+        with self.subTest("session the host did not confirm"):
+            self.assertIsNone(self.create(PROMPT, sid="s2", call="c2"))
+        with self.subTest("a source that is not a person at this machine"):
+            env.update(HERMES_SESSION_ID="s3", HERMES_SESSION_SOURCE="kanban")
+            self.assertIsNone(self.create(PROMPT, sid="s3", call="c3"))
+        with self.subTest("a platform with no chat id"):
+            env.update(HERMES_SESSION_SOURCE="cli", HERMES_SESSION_PLATFORM="api_server")
+            self.assertIsNone(self.create(PROMPT, sid="s3", call="c4"))
+        with self.subTest("a messaging chat"):
+            env.update(HERMES_SESSION_PLATFORM="telegram", HERMES_SESSION_CHAT_ID="100")
+            self.assertIsNone(self.create(PROMPT, sid="s3", call="c5"))
 
     def test_veto_fires_on_matching_create_with_message(self):
         self.decline()
@@ -1071,6 +1100,304 @@ class TestCommand(Base):
         self.decline()
         self.clock.t = NOW + 31 * DAY
         self.assertEqual(self.d.command("list"), "No active declines.")
+
+
+class TestHostCards(Base):
+    """Approval events as Hermes 1.1.1 sends them: no `kind`, and for a suggested job, no call ID."""
+
+    ARGS = {"action": "create", "prompt": PROMPT, "schedule": "every 1d", "deliver": "local"}
+
+    def setUp(self):
+        super().setUp()
+        self.d._session_env = {"HERMES_SESSION_KEY": "k1"}.get
+        self.d.refresh()
+
+    def propose(self, call="c1", name="passport", prompt=PROMPT, result=None):
+        args = {**self.ARGS, "prompt": prompt, "name": name}
+        context = dict(tool_name="cronjob_manage", session_id="s1", tool_call_id=call)
+        self.assertIsNone(self.d.pre_tool_call(**context, args=args))
+        self.d.post_tool_call(**context, args=args, result=result if result is not None else json.dumps(
+            {"success": True, "proposed": True, "name": name, "message": "not saved yet"}))
+
+    def card(self, description, choice="deny", key="k1", pattern="cron_create", call=""):
+        self.d.post_approval_response(choice=choice, pattern_key=pattern, pattern_keys=[pattern], session_key=key,
+                                      tool_call_id=call, surface="cli", description=description)
+
+    @staticmethod
+    def line(name, prompt):
+        return 'Schedule "%s" (every 1440m, runs until you stop it): %s; runs on your main model; results go to nowhere' % (name, prompt)
+
+    def texts(self):
+        return [r["fingerprint"]["text"] for r in self.records()]
+
+    def test_outward_job_card_denial_is_recorded(self):
+        self.assertIsNone(self.d.pre_tool_call(tool_name="cronjob_manage", args=self.ARGS, tool_call_id="c1",
+                                               session_id="s1"))
+        self.card(self.line("passport", PROMPT), pattern="cron_create_outward", call="c1")
+        self.assertEqual(self.texts(), [core.normalize_prompt(PROMPT)])
+
+    def test_denied_turn_end_card_records_the_suggested_job_once(self):
+        self.propose()
+        self.card(self.line("passport", PROMPT))
+        self.assertEqual(self.texts(), [core.normalize_prompt(PROMPT)])
+        self.card(self.line("passport", PROMPT))  # a replay has nothing left to record
+        self.assertEqual(len(self.records()), 1)
+
+    def test_classic_cli_keys_the_card_by_session_id(self):
+        self.d._session_env = {}.get
+        self.propose()
+        self.card(self.line("passport", PROMPT), key="s1")
+        self.assertEqual(len(self.records()), 1)
+
+    def test_denied_batch_card_records_every_job_it_lists(self):
+        self.propose("c1", "passport", PROMPT)
+        self.propose("c2", "slack", OTHER)
+        self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s; runs on Demo 5; results go to nowhere\n2. "slack" (every 1440m): %s; '
+                  'runs on Demo 5; results go to nowhere\nWhy: Hermes suggested it' % (PROMPT, OTHER))
+        self.assertEqual(self.texts(), [core.normalize_prompt(PROMPT), core.normalize_prompt(OTHER)])
+
+    def test_turn_end_card_denial_needs_the_same_chat_name_prompt_and_card(self):
+        self.propose()
+        for kw in (dict(key="k2"), dict(key=""), dict(pattern="cron_update"), dict(pattern="plugin_rule:cron_create"),
+                   dict(pattern="rm"), dict(call="c9")):
+            self.card(self.line("passport", PROMPT), **kw)
+        self.card(self.line("other-name", PROMPT))
+        self.card(self.line("passport", OTHER))
+        self.card("")
+        self.assertEqual(self.records(), [])
+        self.card(self.line("passport", PROMPT))
+        self.assertEqual(len(self.records()), 1)
+
+    def test_a_denial_is_recorded_only_for_the_job_the_card_shows(self):
+        short, long = "Summarize the notes", "Summarize the notes from the June meeting"
+        for shown in (short, long):
+            with self.subTest(shown=shown):
+                self.d.command("clear")
+                self.d._deferred.clear()
+                self.d.refresh()
+                for prompt in (short, long):
+                    self.propose("%s/%s" % (len(shown), len(prompt)), "weekly", prompt)
+                self.card(self.line("weekly", shown))
+                self.assertEqual(self.texts(), [core.normalize_prompt(shown)])
+                self.assertEqual([r["prompt"] for r in self.d._deferred], [p for p in (short, long) if p != shown])
+
+    def test_a_longer_prompt_is_not_taken_for_the_shorter_one_waiting(self):
+        short = "Summarize the notes"
+        self.propose(name="weekly", prompt=short)
+        for more in ("; checks each section", "; checks a.py first each run", "; runs in /tmp", "; runs on Fridays", "; results go to Ann",
+                     "; runs on Fridays; results go to Ann", " (skills: x)", "; reads output of a", "; tools: all of them; copied into the chat's history",
+                     "; only looks things up, never acts; only looks things up, never acts", "\nand more"):
+            self.card(self.line("weekly", short + more))
+        self.assertEqual(self.records(), [])
+        self.card(self.line("weekly", short).replace("; runs on", "; tools: web, file; runs on") + "\nWhy: x")
+        self.assertEqual(len(self.records()), 1)
+
+    def test_details_the_proposal_asked_for_are_expected_on_the_card(self):
+        extra = dict(skills=["a", "b"], script="x.py", workdir="/w", context_from=["j"])
+        with mock.patch.dict(self.ARGS, extra):
+            self.propose()
+        line = self.line("passport", PROMPT)
+        self.card(line.replace("; runs on", " (skills: a) (after running script x.py); runs in /w; reads output of j; runs on"))
+        self.card(line.replace("; runs on", " (skills: a, b) (after running script x.py); runs in /archive; reads output of j; runs on"))
+        self.card(line.replace("; runs on", " (skills: a, b) (after running script x.py); reads output of j; runs on"))
+        self.assertEqual(self.records(), [])  # another job's skills or folder, or none
+        self.card(line.replace("; runs on", " (skills: a, b) (after running script x.py); runs in /w; reads output of j; runs on"))
+        self.assertEqual(len(self.records()), 1)
+
+    def test_a_script_is_matched_by_its_whole_name_with_or_without_its_first_lines(self):
+        for key, before, after in (("script", " (after running ", ")"), ("monitor_script", "; checks ", " first each run")):
+            for shown, own in (("report.py", True), ("weekly-report.py", False), ("sub/report.py", False), ("report.py.bak", False)):
+                for body in ("", ":\nprint('a) b; c')\n\nrun()"):
+                    with self.subTest(key=key, shown=shown, body=body):
+                        self.d.command("clear")
+                        self.d._deferred.clear()
+                        self.d.refresh()
+                        with mock.patch.dict(self.ARGS, {key: "report.py"}):
+                            self.propose("%s%s%s" % (key, shown, len(body)))
+                        self.card(self.line("passport", PROMPT).replace("; runs on", before + "script " + shown + body + after + "; runs on") + "\nWhy: x")
+                        self.assertEqual(len(self.records()), int(own))
+
+    def test_a_script_preview_does_not_reach_into_the_next_job(self):
+        with mock.patch.dict(self.ARGS, script="x.py", workdir="/w"):
+            self.propose()
+        tail = "; runs on Demo 5; results go to nowhere"
+        self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s (after running script x.py:\na)\n2. "slack" (every 1440m): %s '
+                  "(after running script y.py); runs in /w%s" % (PROMPT, OTHER, tail))
+        self.assertEqual(self.records(), [])
+
+    def test_a_numbered_list_inside_a_job_is_not_the_next_job(self):
+        tail = "; runs on Demo 5; results go to nowhere"
+        for item in ('3. "Shipping"', '2. "Shipping"', '1. "Shipping" (all)', '3. "x" (every 1h): y'):
+            for where in ("prompt", "script"):
+                with self.subTest(item=item, where=where):
+                    self.d.command("clear")
+                    self.d._deferred.clear()
+                    self.d.refresh()
+                    prompt, extra, body = PROMPT, {}, ""
+                    if where == "prompt":
+                        prompt = PROMPT + "\nCheck:\n" + item + "\nthen stop"
+                    else:
+                        extra, body = {"script": "x.py"}, " (after running script x.py:\n%s\nrun())" % item
+                    with mock.patch.dict(self.ARGS, extra):
+                        self.propose(item + where, "passport", prompt)
+                    self.propose(item + where + "2", "slack", OTHER)
+                    self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s%s%s\n2. "slack" (every 1440m): %s%s\nWhy: x'
+                              % (prompt, body, tail, OTHER, tail))
+                    self.assertEqual(len(self.records()), 2)
+
+    def test_a_prompt_that_ends_in_a_folder_is_not_the_shorter_job_with_a_folder(self):
+        short = "Prepare the monthly report"
+        with mock.patch.dict(self.ARGS, workdir="/reports"):
+            self.propose(name="weekly", prompt=short)
+        self.card(self.line("weekly", short + "; runs in /archive"))
+        self.assertEqual(self.records(), [])
+        self.propose("c2", "weekly", short + "; runs in /archive")
+        self.card(self.line("weekly", short + "; runs in /archive"))
+        self.assertEqual(self.texts(), [core.normalize_prompt(short + "; runs in /archive")])
+        self.card(self.line("weekly", short).replace("; runs on", "; runs in /reports; runs on"))
+        self.assertEqual(len(self.records()), 2)
+
+    def test_a_job_named_inside_another_jobs_prompt_is_not_the_one_denied(self):
+        self.propose("c1", "passport", PROMPT)
+        inner = self.line("passport", PROMPT)[len("Schedule "):]
+        self.propose("c2", "outer", "Post this:\n1. " + inner)
+        self.card(self.line("outer", "Post this:\n1. " + inner))
+        self.assertEqual(self.texts(), [core.normalize_prompt("Post this:\n1. " + inner)])
+        self.d.command("clear")
+        self.d.refresh()
+        self.card("Schedule these 2 jobs:\n1. \"x\" (every 1h): do:\n2. %s\n2. \"y\" (every 1h): z; runs on m; results go to n" % inner)
+        self.assertEqual(self.records(), [])
+
+    def test_same_name_and_prompt_with_different_targets_record_nothing(self):
+        self.propose("c1")
+        with mock.patch.dict(self.ARGS, deliver="telegram:1"):
+            self.propose("c2")
+        self.card(self.line("passport", PROMPT))
+        self.assertEqual(self.records(), [])
+
+    def test_answered_or_unproposed_turn_end_cards_record_nothing(self):
+        for choice in ("once", "always", "session"):
+            self.propose("kept-" + choice)
+            self.card(self.line("passport", PROMPT), choice=choice)
+            self.card(self.line("passport", PROMPT))  # already answered
+        for result in ('{"success": true, "job_id": "j", "name": "passport"}', '{"success": false}', "not json",
+                       '["proposed"]', None):
+            args = {**self.ARGS, "name": "passport"}
+            context = dict(tool_name="cronjob_manage", session_id="s1", tool_call_id="r%s" % result)
+            self.d.pre_tool_call(**context, args=args)
+            self.d.post_tool_call(**context, args=args, result=result)
+            self.card(self.line("passport", PROMPT))
+        self.assertEqual(self.records(), [])
+
+
+class TestHardening(Base):
+    def test_newest_declines_are_compared_before_the_budget_runs_out(self):
+        fp = core.make_fingerprint(PROMPT, "local", "30m")
+        old = {"id": "old", "ts": NOW - 2, "fingerprint": core.make_fingerprint(OTHER, "local", "30m")}
+        new = {"id": "new", "ts": NOW - 1, "fingerprint": fp}
+        ticks = iter([0.0, 2.0, 2.0])  # time for one comparison only
+        with mock.patch.object(core.time, "monotonic", lambda: next(ticks)):
+            hit = core.find_match((old, new), fp, 0.6, 30, NOW, deadline=1.0)
+        self.assertEqual(hit and hit["id"], "new")
+
+    def test_long_turn_refreshes_the_snapshot_after_any_tool(self):
+        clock = [1000.0]
+        with mock.patch.object(plugin.time, "monotonic", lambda: clock[0]):
+            self.d.refresh()
+            core.Store(self.state).add(session_key="", surface="cli", now=NOW,
+                                       fingerprint=core.make_fingerprint(PROMPT, "local", "30m"))
+            clock[0] += plugin.SNAPSHOT_TTL + 1
+            self.d.post_tool_call(tool_name="terminal", tool_call_id="t1")
+            res = self.d.pre_tool_call(tool_name="cronjob_manage", tool_call_id="c2", session_id="s1",
+                                       args={"action": "create", "prompt": PROMPT, "deliver": "local"})
+        self.assertEqual(res["action"], "block")
+
+    def test_unreadable_store_is_not_thrown_away(self):
+        self.decline()
+        path = os.path.join(self.state, "declines.json")
+        with open(path, "rb") as fh:
+            before = fh.read()
+        real_open = open
+
+        def failing(file, *a, **kw):
+            if str(file) == path:
+                raise OSError(24, "too many open files")
+            return real_open(file, *a, **kw)
+
+        with mock.patch("builtins.open", failing):
+            with self.assertRaises(OSError):
+                core.Store(self.state).add(session_key="", surface="cli", fingerprint={"text": "x", "deliver": "local"})
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertEqual([n for n in os.listdir(self.state) if ".corrupt-" in n], [])
+
+    def test_one_bad_record_does_not_switch_off_the_others(self):
+        good = core.make_fingerprint(PROMPT, "local", "30m")
+        bad = [{"id": "b1", "ts": NOW, "fingerprint": {"text": 5, "deliver": "local"}},
+               {"id": "b2", "ts": 1e300, "fingerprint": good},
+               {"id": "b3", "ts": NOW, "fingerprint": {"text": "x", "deliver": ["local"]}}]
+        os.makedirs(self.state, mode=0o700)
+        with open(os.path.join(self.state, "declines.json"), "w") as fh:
+            json.dump({"declines": bad + [{"id": "good", "ts": NOW, "fingerprint": good}]}, fh)
+        res = self.create(deliver="local")
+        self.assertEqual(res["action"], "block")
+        self.assertIn("good", self.d.command("list"))
+
+    def test_command_gives_up_on_a_held_lock(self):
+        self.decline()
+        done = []
+        with open(os.path.join(self.state, "declines.lock"), "r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.object(core, "LOCK_WAIT", 0.1, create=True), \
+                    mock.patch.object(plugin.log, "warning") as warned:
+                worker = threading.Thread(target=lambda: done.append(self.d.command("clear")), daemon=True)
+                worker.start()
+                worker.join(2)
+                finished = list(done)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                worker.join(2)
+        self.assertEqual(finished, ["hermes-declines could not run that command (see the Hermes log)."])
+        self.assertTrue(warned.called)
+        self.assertEqual(len(self.records()), 1)
+
+    def test_a_new_process_holds_what_an_earlier_one_recorded(self):
+        self.decline(deliver="local")
+        later = plugin.Declines(lambda k, default=None: self.cfg.get(k, default), jobs_loader=lambda: [],
+                                clock=self.clock)
+        later.refresh()
+        res = later.pre_tool_call(tool_name="cronjob_manage", tool_call_id="n1", session_id="s9",
+                                  args={"action": "create", "prompt": PROMPT, "deliver": "local"})
+        self.assertEqual(res["action"], "block")
+
+    def test_full_disk_keeps_the_old_store_and_leaves_no_temp_file(self):
+        self.decline()
+        path = os.path.join(self.state, "declines.json")
+        with open(path, "rb") as fh:
+            before = fh.read()
+        with mock.patch.object(core.os, "fsync", side_effect=OSError(28, "No space left on device")), \
+                mock.patch.object(plugin.log, "warning") as warned:
+            self.assertIsNone(self.create(OTHER, call="c2"))
+            self.deny(tool_call_id="c2")
+        self.assertTrue(warned.called)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertEqual(sorted(os.listdir(self.state)), ["declines.json", "declines.lock"])
+
+    def test_a_field_over_the_cap_is_neither_compared_nor_recorded(self):
+        long = "word " * (plugin.MAX_FIELD // 5 + 1)
+        self.assertIsNone(self.create(long))
+        self.deny()
+        self.assertEqual(self.records(), [])
+
+    def test_no_network_or_subprocess_imports(self):
+        for name in ("__init__.py", "core.py"):
+            tree = ast.parse((_load.ROOT / name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                         else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+                for imported in names:
+                    self.assertNotIn(imported.split(".")[0],
+                                     {"socket", "ssl", "urllib", "http", "requests", "httpx", "subprocess"}, name)
 
 
 class TestRegister(unittest.TestCase):
