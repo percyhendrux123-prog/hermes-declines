@@ -1197,12 +1197,33 @@ class TestHostCards(Base):
         with mock.patch.dict(self.ARGS, extra):
             self.propose()
         line = self.line("passport", PROMPT)
-        self.card(line.replace("; runs on", " (skills: a) (after running x.py); runs in /w; reads output of j; runs on"))
-        self.card(line.replace("; runs on", " (skills: a, b) (after running x.py); runs in /archive; reads output of j; runs on"))
-        self.card(line.replace("; runs on", " (skills: a, b) (after running x.py); reads output of j; runs on"))
+        self.card(line.replace("; runs on", " (skills: a) (after running script x.py); runs in /w; reads output of j; runs on"))
+        self.card(line.replace("; runs on", " (skills: a, b) (after running script x.py); runs in /archive; reads output of j; runs on"))
+        self.card(line.replace("; runs on", " (skills: a, b) (after running script x.py); reads output of j; runs on"))
         self.assertEqual(self.records(), [])  # another job's skills or folder, or none
-        self.card(line.replace("; runs on", " (skills: a, b) (after running x.py); runs in /w; reads output of j; runs on"))
+        self.card(line.replace("; runs on", " (skills: a, b) (after running script x.py); runs in /w; reads output of j; runs on"))
         self.assertEqual(len(self.records()), 1)
+
+    def test_a_script_is_matched_by_its_whole_name_with_or_without_its_first_lines(self):
+        for key, before, after in (("script", " (after running ", ")"), ("monitor_script", "; checks ", " first each run")):
+            for shown, own in (("report.py", True), ("weekly-report.py", False), ("sub/report.py", False), ("report.py.bak", False)):
+                for body in ("", ":\nprint('a) b; c')\n\nrun()"):
+                    with self.subTest(key=key, shown=shown, body=body):
+                        self.d.command("clear")
+                        self.d._deferred.clear()
+                        self.d.refresh()
+                        with mock.patch.dict(self.ARGS, {key: "report.py"}):
+                            self.propose("%s%s%s" % (key, shown, len(body)))
+                        self.card(self.line("passport", PROMPT).replace("; runs on", before + "script " + shown + body + after + "; runs on") + "\nWhy: x")
+                        self.assertEqual(len(self.records()), int(own))
+
+    def test_a_script_preview_does_not_reach_into_the_next_job(self):
+        with mock.patch.dict(self.ARGS, script="x.py", workdir="/w"):
+            self.propose()
+        tail = "; runs on Demo 5; results go to nowhere"
+        self.card('Schedule these 2 jobs:\n1. "passport" (every 1440m): %s (after running script x.py:\na)\n2. "slack" (every 1440m): %s '
+                  "(after running script y.py); runs in /w%s" % (PROMPT, OTHER, tail))
+        self.assertEqual(self.records(), [])
 
     def test_a_prompt_that_ends_in_a_folder_is_not_the_shorter_job_with_a_folder(self):
         short = "Prepare the monthly report"

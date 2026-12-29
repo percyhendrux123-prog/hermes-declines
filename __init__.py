@@ -18,7 +18,7 @@ import time
 from collections import deque
 from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import core
 
@@ -73,16 +73,17 @@ def _chat_scope(origin: Any) -> str:
     return core.scope_digest("chat", *fields)
 
 
-def _card_rows(card: str) -> List[int]:
-    """Where each job listed on a schedule card starts; a row number that appears twice is left out."""
+def _card_rows(card: str) -> List[Tuple[int, int]]:
+    """Where each job listed on a schedule card starts and ends; a row number that appears twice is left out."""
     if card.startswith('Schedule "'):
-        return [len("Schedule ")]
+        return [(len("Schedule "), len(card))]
     head = re.match(r"Schedule these (\d{1,3}) jobs:(?=\n)", card)
     if head is None:
         return []
-    seen: Dict[int, List[int]] = {}
-    for row in CARD_ROW.finditer(card, head.end()):
-        seen.setdefault(int(row.group(1)), []).append(row.end())
+    seen: Dict[int, List[Tuple[int, int]]] = {}
+    rows = list(CARD_ROW.finditer(card, head.end()))
+    for row, after in zip(rows, rows[1:] + [None]):
+        seen.setdefault(int(row.group(1)), []).append((row.end(), after.start() if after else len(card)))
     return [seen[n][0] for n in range(1, int(head.group(1)) + 1) if len(seen.get(n, ())) == 1]
 
 
@@ -94,14 +95,14 @@ def _tail(args: Dict[str, Any]) -> "re.Pattern[str]":
     names = [skills] if isinstance(skills, str) else skills if isinstance(skills, (list, tuple)) else []
     parts = [r" \(skills: %s\)" % ", ".join(re.escape(str(name)) for name in names)] if names else []
 
-    def named(key: str) -> str:
-        return re.escape(_text(args.get(key)).strip().rsplit("/", 1)[-1])
+    def script(key: str) -> str:  # its name as given, and its first lines when Hermes could read it
+        return r"script %s(?::\n[\s\S]{0,20000}?)?" % re.escape(_text(args.get(key)).strip())
 
     # A detail that was asked for has to be there with its own value.
     if args.get("script"):
-        parts.append(r" \(after running [^\n]{0,1000}?%s[^\n]{0,1000}?\)" % named("script"))
+        parts.append(r" \(after running %s\)" % script("script"))
     if args.get("monitor_script"):
-        parts.append(r"; checks [^;\n]{0,1000}?%s[^;\n]{0,1000}? first each run" % named("monitor_script"))
+        parts.append(r"; checks %s first each run" % script("monitor_script"))
     if args.get("monitor_url"):
         parts.append(r"; checks URL %s first each run" % re.escape(_text(args["monitor_url"]).strip()))
     if args.get("workdir"):
@@ -123,14 +124,14 @@ def _tail(args: Dict[str, Any]) -> "re.Pattern[str]":
     return re.compile("".join(parts))
 
 
-def _shows(card: str, start: int, row: Dict[str, Any]) -> bool:
-    """Whether the line at *start* is this job: its exact name, its exact prompt and nothing unexplained."""
+def _shows(card: str, start: int, end: int, row: Dict[str, Any]) -> bool:
+    """Whether the entry from *start* to *end* is this job: its exact name, its exact prompt and nothing unexplained."""
     label = '"%s" (' % row["name"]
     if not card.startswith(label, start):
         return False
     when = re.compile(r"[^()\n]{0,400}\): ").match(card, start + len(label))
     return (when is not None and card.startswith(row["prompt"], when.end())
-            and row["tail"].match(card, when.end() + len(row["prompt"])) is not None)
+            and row["tail"].match(card, when.end() + len(row["prompt"]), end) is not None)
 
 
 def _resolve_job(ref: str, jobs):
@@ -329,8 +330,8 @@ class Declines:
             now, found = time.monotonic(), []
             self._deferred = [row for row in self._deferred if now - row["ts"] < PENDING_TTL]
             here = [row for row in self._deferred if key in row["keys"]]
-            for start in starts:
-                fits = [row for row in here if _shows(card, start, row)]
+            for start, end in starts:
+                fits = [row for row in here if _shows(card, start, end, row)]
                 if fits and all(row["fp"] == fits[0]["fp"] for row in fits):
                     unused = next((row for row in fits if all(row is not other for other in found)), None)
                     if unused is not None:
